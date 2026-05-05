@@ -4,9 +4,9 @@ This repo contains a Greasemonkey/Tampermonkey userscript that records daily usa
 
 It tracks:
 
-- how many times a tracked website was opened
-- the timestamp for each open
-- active time for each visit
+- how many distinct tab sessions a tracked website had
+- the timestamp for each session start
+- active time for each session
 - total active time per tracked website per day
 
 ## Install
@@ -54,4 +54,6 @@ The stats are stored locally in the userscript manager's storage under `websiteU
 
 ## Timing Behavior
 
-Time is counted while the page is visible. If the page has no activity for five minutes, it stops adding active time until activity resumes. The current visit is saved every 15 seconds and when the page is hidden or closed.
+Time is counted while the page is visible. If the page has no activity for five minutes, it stops adding active time until activity resumes. The current session is saved every 15 seconds and when the page is hidden or closed.
+
+Reloads in the same tab are merged into the same session when the page comes back within two minutes. This avoids counting single-page-app project switches or other full-tab refreshes as separate opens.

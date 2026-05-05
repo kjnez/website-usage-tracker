@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Website Usage Tracker
 // @namespace    local.website-usage-tracker
-// @version      1.0.0
-// @description  Track daily visits, open times, per-visit duration, and total time for configured websites.
+// @version      1.0.1
+// @description  Track daily sessions, opening times, per-session duration, and total time for configured websites.
 // @author       local
 // @match        *://example.com/*
 // @match        *://*.example.com/*
@@ -46,13 +46,15 @@
 
   const SETTINGS = {
     storageKey: 'websiteUsageTracker.v1',
+    tabSessionKey: 'websiteUsageTracker.activeVisit.v1',
     heartbeatMs: 15_000,
     idleAfterMs: 5 * 60_000,
+    resumeWithinMs: 2 * 60_000,
     dashboardHash: '#website-usage-tracker',
   };
 
   const now = () => Date.now();
-  const visitId = `${now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  const createVisitId = () => `${now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   const page = {
     host: location.hostname.toLowerCase(),
     path: location.pathname,
@@ -127,24 +129,36 @@
     if (started) return;
     started = true;
 
+    const siteLabel = labelForRule(matchedSite);
+    const date = localDateKey(new Date());
+    const tabSession = readTabSession(siteLabel);
     currentVisit = {
-      id: visitId,
-      site: labelForRule(matchedSite),
+      id: tabSession?.id || createVisitId(),
+      site: siteLabel,
       host: page.host,
       url: location.href,
       title: document.title || '',
-      date: localDateKey(new Date()),
-      openedAt: new Date().toISOString(),
+      date,
+      openedAt: tabSession?.openedAt || new Date().toISOString(),
       closedAt: null,
-      durationMs: 0,
+      durationMs: tabSession?.durationMs || 0,
       lastSeenAt: new Date().toISOString(),
     };
+    activeMs = currentVisit.durationMs;
 
     const db = await readDb();
     const day = ensureDay(db, currentVisit.date);
     const site = ensureSite(day, currentVisit.site, page.host);
-    site.opens += 1;
-    site.visits.push(currentVisit);
+    const storedVisit = findVisit(db, currentVisit.date, currentVisit.site, currentVisit.id);
+    if (storedVisit) {
+      const previousDuration = storedVisit.durationMs || 0;
+      Object.assign(storedVisit, currentVisit);
+      site.totalMs = Math.max(0, (site.totalMs || 0) + currentVisit.durationMs - previousDuration);
+    } else {
+      site.opens += 1;
+      site.visits.push(currentVisit);
+    }
+    saveTabSession();
     await writeDb(db);
   }
 
@@ -156,6 +170,8 @@
     currentVisit.title = document.title || currentVisit.title;
     currentVisit.url = location.href;
     currentVisit.lastSeenAt = new Date().toISOString();
+    currentVisit.closedAt = null;
+    saveTabSession();
 
     const db = await readDb();
     const storedVisit = findVisit(db, currentVisit.date, currentVisit.site, currentVisit.id);
@@ -177,6 +193,7 @@
     currentVisit.durationMs = activeMs;
     currentVisit.closedAt = new Date().toISOString();
     currentVisit.lastSeenAt = currentVisit.closedAt;
+    saveTabSession();
 
     const db = await readDb();
     const storedVisit = findVisit(db, currentVisit.date, currentVisit.site, currentVisit.id);
@@ -186,6 +203,52 @@
       const site = ensureSite(ensureDay(db, currentVisit.date), currentVisit.site, page.host);
       site.totalMs = Math.max(0, (site.totalMs || 0) + currentVisit.durationMs - previousDuration);
       await writeDb(db);
+    }
+  }
+
+  function readTabSession(siteLabel) {
+    try {
+      const raw = sessionStorage.getItem(SETTINGS.tabSessionKey);
+      if (!raw) return null;
+
+      const value = JSON.parse(raw);
+      if (!value || typeof value !== 'object') return null;
+      if (value.site !== siteLabel) return null;
+      if (value.date !== localDateKey(new Date())) return null;
+      if (!value.id || !value.openedAt) return null;
+
+      const lastSeen = Date.parse(value.lastSeenAt || value.openedAt);
+      if (!Number.isFinite(lastSeen) || now() - lastSeen > SETTINGS.resumeWithinMs) return null;
+
+      return {
+        id: String(value.id),
+        site: String(value.site),
+        date: String(value.date),
+        openedAt: String(value.openedAt),
+        durationMs: Math.max(0, Number(value.durationMs) || 0),
+      };
+    } catch (_error) {
+      return null;
+    }
+  }
+
+  function saveTabSession() {
+    if (!currentVisit) return;
+
+    try {
+      sessionStorage.setItem(
+        SETTINGS.tabSessionKey,
+        JSON.stringify({
+          id: currentVisit.id,
+          site: currentVisit.site,
+          date: currentVisit.date,
+          openedAt: currentVisit.openedAt,
+          durationMs: currentVisit.durationMs || activeMs || 0,
+          lastSeenAt: currentVisit.lastSeenAt || new Date().toISOString(),
+        }),
+      );
+    } catch (_error) {
+      // Browsers can block sessionStorage; tracking still works without reload merging.
     }
   }
 
@@ -498,13 +561,13 @@
   function renderDay(container, db, date) {
     const day = db.days[date] || { sites: {} };
     const sites = Object.values(day.sites || {}).sort((a, b) => (b.totalMs || 0) - (a.totalMs || 0));
-    const totalOpens = sites.reduce((sum, site) => sum + (site.opens || 0), 0);
+    const totalSessions = sites.reduce((sum, site) => sum + (site.opens || 0), 0);
     const totalMs = sites.reduce((sum, site) => sum + (site.totalMs || 0), 0);
 
     container.innerHTML = `
       <section class="summary">
         <div class="metric"><strong>${sites.length}</strong><span>Tracked sites</span></div>
-        <div class="metric"><strong>${totalOpens}</strong><span>Total opens</span></div>
+        <div class="metric"><strong>${totalSessions}</strong><span>Total sessions</span></div>
         <div class="metric"><strong>${formatDuration(totalMs)}</strong><span>Total active time</span></div>
       </section>
       ${
@@ -513,9 +576,9 @@
               <thead>
                 <tr>
                   <th>Site</th>
-                  <th>Opens</th>
+                  <th>Sessions</th>
                   <th>Total</th>
-                  <th>Visits</th>
+                  <th>Session details</th>
                 </tr>
               </thead>
               <tbody>
