@@ -1,16 +1,10 @@
 // ==UserScript==
 // @name         Website Usage Tracker
 // @namespace    local.website-usage-tracker
-// @version      1.0.1
+// @version      1.1.0
 // @description  Track daily sessions, opening times, per-session duration, and total time for configured websites.
 // @author       local
-// @match        *://example.com/*
-// @match        *://*.example.com/*
-// Add one @match line per website you want to track.
-// Examples:
-// @match        *://news.ycombinator.com/*
-// @match        *://*.reddit.com/*
-// @match        https://github.com/your-org/*
+// @match        *://*/*
 // @run-at       document-start
 // @grant        GM.getValue
 // @grant        GM.setValue
@@ -25,27 +19,9 @@
 (function () {
   'use strict';
 
-  /*
-   * Edit this list to choose what gets tracked.
-   * Keep it in sync with the @match lines above so the script only runs where
-   * it can record usage.
-   *
-   * Matching rules:
-   * - "example.com" tracks example.com and all subdomains.
-   * - "*.example.com" tracks only subdomains, not example.com itself.
-   * - "https://example.com/docs" tracks only that origin and path prefix.
-   * - /regex/ patterns are tested against the full current URL.
-   */
-  const TRACKED_SITES = [
-    'example.com',
-    // 'news.ycombinator.com',
-    // '*.reddit.com',
-    // 'https://github.com/your-org',
-    // /^https:\/\/(www\.)?youtube\.com\/watch\b/,
-  ];
-
   const SETTINGS = {
     storageKey: 'websiteUsageTracker.v1',
+    configKey: 'websiteUsageTracker.config.v1',
     tabSessionKey: 'websiteUsageTracker.activeVisit.v1',
     heartbeatMs: 15_000,
     idleAfterMs: 5 * 60_000,
@@ -57,14 +33,12 @@
   const createVisitId = () => `${now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   const page = {
     host: location.hostname.toLowerCase(),
-    path: location.pathname,
   };
 
-  const matchedSite = getMatchedSite();
-  if (!matchedSite) {
-    registerMenuCommands();
-    return;
-  }
+  const DEFAULT_TRACKING_CONFIG = {
+    version: 1,
+    rules: [],
+  };
 
   let currentVisit = null;
   let started = false;
@@ -75,61 +49,39 @@
   let lastRecordedUrl = location.href;
 
   registerMenuCommands();
-  startVisit();
-
-  window.addEventListener('focus', markActivity, true);
-  window.addEventListener('blur', flushVisit, true);
-  window.addEventListener('mousemove', markActivity, true);
-  window.addEventListener('keydown', markActivity, true);
-  window.addEventListener('scroll', markActivity, true);
-  window.addEventListener('pointerdown', markActivity, true);
-  document.addEventListener('visibilitychange', onVisibilityChange, true);
-  window.addEventListener('pagehide', finalizeVisit, true);
-  window.addEventListener('beforeunload', finalizeVisit, true);
-
-  setInterval(flushVisit, SETTINGS.heartbeatMs);
-  installSpaUrlWatcher();
   maybeOpenDashboardFromHash();
+  initializeTracking();
 
-  function getMatchedSite() {
-    const url = location.href;
-    return TRACKED_SITES.find((rule) => matchesRule(rule, url, page.host, page.path)) || null;
+  async function initializeTracking() {
+    const config = await readTrackingConfig();
+    const matchedRule = getMatchedTrackingRule(config);
+    if (!matchedRule) return;
+
+    startTracking(getSiteLabel(matchedRule));
   }
 
-  function matchesRule(rule, url, host, path) {
-    if (rule instanceof RegExp) return rule.test(url);
+  function startTracking(siteLabel) {
+    if (started) return;
 
-    const raw = String(rule).trim().toLowerCase();
-    if (!raw) return false;
+    window.addEventListener('focus', markActivity, true);
+    window.addEventListener('blur', flushVisit, true);
+    window.addEventListener('mousemove', markActivity, true);
+    window.addEventListener('keydown', markActivity, true);
+    window.addEventListener('scroll', markActivity, true);
+    window.addEventListener('pointerdown', markActivity, true);
+    document.addEventListener('visibilitychange', onVisibilityChange, true);
+    window.addEventListener('pagehide', finalizeVisit, true);
+    window.addEventListener('beforeunload', finalizeVisit, true);
 
-    if (raw.startsWith('http://') || raw.startsWith('https://')) {
-      try {
-        const parsed = new URL(raw);
-        const expectedPath = parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, '');
-        const currentPath = path.replace(/\/+$/, '');
-        return (
-          location.protocol === parsed.protocol &&
-          host === parsed.hostname.toLowerCase() &&
-          (!expectedPath || currentPath === expectedPath || currentPath.startsWith(`${expectedPath}/`))
-        );
-      } catch (_error) {
-        return false;
-      }
-    }
-
-    if (raw.startsWith('*.')) {
-      const domain = raw.slice(2);
-      return host.endsWith(`.${domain}`);
-    }
-
-    return host === raw || host.endsWith(`.${raw}`);
+    setInterval(flushVisit, SETTINGS.heartbeatMs);
+    installSpaUrlWatcher();
+    startVisit(siteLabel);
   }
 
-  async function startVisit() {
+  async function startVisit(siteLabel) {
     if (started) return;
     started = true;
 
-    const siteLabel = labelForRule(matchedSite);
     const date = localDateKey(new Date());
     const tabSession = readTabSession(siteLabel);
     currentVisit = {
@@ -315,9 +267,54 @@
     const register = getMenuRegister();
     if (!register) return;
 
+    register('Track this site', trackCurrentSite);
+    register('Configure tracked sites', configureTrackedSites);
     register('Show website usage stats', showDashboard);
     register('Export website usage JSON', exportJson);
     register('Reset website usage data', resetAllData);
+  }
+
+  async function trackCurrentSite() {
+    const config = await readTrackingConfig();
+    const existingRule = config.rules.find((rule) => matchesTrackingRule(rule, location.href, page.host, location.pathname));
+    if (existingRule) {
+      window.alert(`${page.host} is already tracked by "${existingRule.pattern}".`);
+      return;
+    }
+
+    const label = window.prompt(`Optional dashboard label for ${page.host}:`, '');
+    if (label === null) return;
+
+    const rule = { pattern: page.host, label: label.trim() };
+    config.rules.push(rule);
+    await writeTrackingConfig(config);
+
+    if (!started) startTracking(getSiteLabel(rule));
+    window.alert(`${page.host} is now tracked.`);
+  }
+
+  async function configureTrackedSites() {
+    const config = await readTrackingConfig();
+    const input = window.prompt(
+      [
+        'Tracked sites, separated by commas or new lines.',
+        'Use "pattern = Label" to set a dashboard label.',
+        'Examples: app.posthog.com = PostHog, *.reddit.com',
+      ].join('\n'),
+      serializeTrackingConfig(config),
+    );
+
+    if (input === null) return;
+
+    const nextConfig = {
+      version: 1,
+      rules: parseTrackingConfigText(input),
+    };
+
+    await writeTrackingConfig(nextConfig);
+    const matchedRule = getMatchedTrackingRule(nextConfig);
+    if (!started && matchedRule) startTracking(getSiteLabel(matchedRule));
+    window.alert('Tracked sites saved. Reload any open tracked tabs to apply changes there.');
   }
 
   function maybeOpenDashboardFromHash() {
@@ -639,6 +636,109 @@
     await deleteValue(SETTINGS.storageKey);
   }
 
+  async function readTrackingConfig() {
+    const value = await getValue(SETTINGS.configKey, DEFAULT_TRACKING_CONFIG);
+    return normalizeTrackingConfig(value);
+  }
+
+  async function writeTrackingConfig(config) {
+    await setValue(SETTINGS.configKey, normalizeTrackingConfig(config));
+  }
+
+  function normalizeTrackingConfig(value) {
+    const rules = Array.isArray(value?.rules) ? value.rules : Array.isArray(value?.sites) ? value.sites : [];
+    return {
+      version: 1,
+      rules: rules.map(normalizeTrackingRule).filter(Boolean),
+    };
+  }
+
+  function normalizeTrackingRule(rule) {
+    if (typeof rule === 'string') return parseTrackingRuleLine(rule);
+    if (!rule || typeof rule !== 'object') return null;
+
+    const pattern = String(rule.pattern || '').trim();
+    if (!pattern) return null;
+
+    return {
+      pattern,
+      label: String(rule.label || '').trim(),
+    };
+  }
+
+  function parseTrackingConfigText(text) {
+    return String(text)
+      .split(/[\n,]+/)
+      .map(parseTrackingRuleLine)
+      .filter(Boolean);
+  }
+
+  function parseTrackingRuleLine(line) {
+    const trimmed = String(line).trim();
+    if (!trimmed || trimmed.startsWith('#')) return null;
+
+    const labelMatch = trimmed.match(/^(.+?)\s+=\s+(.+)$/);
+    const pattern = (labelMatch ? labelMatch[1] : trimmed).trim();
+    if (!pattern) return null;
+
+    return {
+      pattern,
+      label: labelMatch ? labelMatch[2].trim() : '',
+    };
+  }
+
+  function serializeTrackingConfig(config) {
+    return normalizeTrackingConfig(config)
+      .rules.map((rule) => (rule.label ? `${rule.pattern} = ${rule.label}` : rule.pattern))
+      .join('\n');
+  }
+
+  function getMatchedTrackingRule(config) {
+    return normalizeTrackingConfig(config).rules.find((rule) =>
+      matchesTrackingRule(rule, location.href, page.host, location.pathname),
+    );
+  }
+
+  function matchesTrackingRule(rule, url, host, path) {
+    const pattern = String(rule?.pattern || '').trim().toLowerCase();
+    if (!pattern) return false;
+
+    if (pattern.startsWith('/') && pattern.endsWith('/') && pattern.length > 2) {
+      try {
+        return new RegExp(pattern.slice(1, -1)).test(url);
+      } catch (_error) {
+        return false;
+      }
+    }
+
+    if (pattern.includes('*') && pattern.includes('://')) {
+      const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+      return new RegExp(`^${escaped}$`, 'i').test(url);
+    }
+
+    if (pattern.startsWith('http://') || pattern.startsWith('https://')) {
+      try {
+        const parsed = new URL(pattern);
+        const expectedPath = parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, '');
+        const currentPath = path.replace(/\/+$/, '');
+        return (
+          location.protocol === parsed.protocol &&
+          host === parsed.hostname.toLowerCase() &&
+          (!expectedPath || currentPath === expectedPath || currentPath.startsWith(`${expectedPath}/`))
+        );
+      } catch (_error) {
+        return false;
+      }
+    }
+
+    if (pattern.startsWith('*.')) {
+      const domain = pattern.slice(2);
+      return host.endsWith(`.${domain}`);
+    }
+
+    return host === pattern || host.endsWith(`.${pattern}`);
+  }
+
   async function readDb() {
     const fallback = { version: 1, days: {} };
     const value = await getValue(SETTINGS.storageKey, fallback);
@@ -677,9 +777,16 @@
     return site.visits.find((visit) => visit.id === id) || null;
   }
 
-  function labelForRule(rule) {
-    if (rule instanceof RegExp) return rule.toString();
-    return String(rule).trim().toLowerCase();
+  function getSiteLabel(rule) {
+    const configuredLabel = String(rule?.label || '').trim();
+    if (configuredLabel) return configuredLabel;
+
+    const pattern = String(rule?.pattern || '').trim();
+    if (!pattern || pattern.includes('*') || pattern.startsWith('/') || pattern.includes('://')) {
+      return page.host;
+    }
+
+    return pattern.replace(/^\*\./, '').toLowerCase();
   }
 
   function localDateKey(date) {

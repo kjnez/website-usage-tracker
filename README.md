@@ -14,39 +14,34 @@ It tracks:
 1. Open your userscript manager.
 2. Create a new userscript.
 3. Paste in `website-usage-tracker.user.js`.
-4. Edit the `@match` lines in the userscript header.
-5. Edit the `TRACKED_SITES` list near the top of the file.
-6. Save the userscript.
+4. Save the userscript.
 
 ## Configure Sites
 
-The `@match` lines decide where the userscript is allowed to run. Add one line per site:
+The script runs broadly, but it only records sites saved in its local tracking config. This config is stored under `websiteUsageTracker.config.v1`, so it survives script updates.
+
+Use your userscript manager menu:
+
+- `Track this site` to add the current hostname
+- `Configure tracked sites` to edit the full stored list
+
+Rules can be separated by commas or new lines:
 
 ```js
-// @match        *://example.com/*
-// @match        *://*.example.com/*
-// @match        *://news.ycombinator.com/*
-// @match        https://github.com/your-org/*
+app.posthog.com = PostHog
+*.reddit.com
+https://github.com/your-org
 ```
 
-Then keep `TRACKED_SITES` in sync. This second list is the script's own safety filter and label source:
-
-```js
-const TRACKED_SITES = [
-  'example.com',                 // example.com and subdomains
-  '*.reddit.com',                // subdomains only
-  'https://github.com/your-org', // origin plus path prefix
-  /^https:\/\/(www\.)?youtube\.com\/watch\b/,
-];
-```
-
-After changing metadata lines like `@match`, some userscript managers require saving/reinstalling the script before the new website list takes effect.
+Use `pattern = Label` when you want a dashboard label instead of the default hostname or domain.
 
 ## View Stats
 
 Use your userscript manager menu on any page:
 
 - `Show website usage stats`
+- `Track this site`
+- `Configure tracked sites`
 - `Export website usage JSON`
 - `Reset website usage data`
 
